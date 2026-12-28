@@ -1,0 +1,209 @@
+#!/bin/bash
+# ACT linuxfix: telepitett Linux rendszerek javitasa.
+. /usr/local/lib/act/common.sh
+MNT=${ACT_LNX_MNT:-/mnt/linux}
+
+usage() {
+    cat <<EOF
+linuxfix list                 telepitett Linux rendszerek keresese
+linuxfix chroot DEV           belepes a rendszerbe (fstab alapjan /boot, ESP is)
+linuxfix grub DEV             GRUB ujratelepitese
+linuxfix passwd DEV [USER]    jelszo csere (alapbol root)
+linuxfix initramfs DEV        initramfs ujraepitese
+linuxfix fsck DEV             fajlrendszer ellenorzes/javitas
+linuxfix luks DEV             titkositott (LUKS) particio megnyitasa
+linuxfix lvm                  LVM kotetek aktivalasa
+linuxfix raid                 mdadm RAID osszerakasa (csak olvashato)
+linuxfix btrfs DEV [CEL]      btrfs ellenorzes, vagy fajlmentes serult kotetrol
+linuxfix backup DEV CEL       /home, /root, /etc mentese
+linuxfix umount
+EOF
+}
+
+list() {
+    local dev fs d name
+    while read -r dev fs; do
+        case $fs in ext2|ext3|ext4|xfs|btrfs|f2fs) ;; *) continue ;; esac
+        d=$(mktemp -d /tmp/act-probe.XXXXXX)
+        local opts=ro
+        case $fs in ext3|ext4) opts=ro,noload ;; xfs) opts=ro,norecovery ;; esac
+        if mount -o "$opts" "$dev" "$d" 2>/dev/null; then
+            for root in "$d" "$d/@" "$d/root"; do
+                if [ -e "$root/etc/os-release" ] || [ -L "$root/etc/os-release" ]; then
+                    name=$(cat "$root/etc/os-release" "$root/usr/lib/os-release" 2>/dev/null | sed -n 's/^PRETTY_NAME=//p' | head -n1 | tr -d '"')
+                    echo "  ${G}${name:-Linux}${N}  $dev ($fs)"
+                    break
+                fi
+            done
+            umount "$d"
+        fi
+        rmdir "$d" 2>/dev/null
+    done < <(lsblk -nrpo NAME,FSTYPE | awk 'NF==2')
+    lsblk -nrpo NAME,FSTYPE | awk '$2=="crypto_LUKS"{print "  LUKS titkositott: "$1"  (linuxfix luks "$1")"} $2=="LVM2_member"{print "  LVM: "$1"  (linuxfix lvm)"}'
+}
+
+umount_all() {
+    [ -e "$MNT/etc/resolv.conf.act-orig" ] || [ -L "$MNT/etc/resolv.conf.act-orig" ] &&
+        { rm -f "$MNT/etc/resolv.conf"; mv "$MNT/etc/resolv.conf.act-orig" "$MNT/etc/resolv.conf"; }
+    mountpoint -q "$MNT" && { umount -R "$MNT" || warn "nem minden valaszthato le (lsof $MNT)"; }
+}
+
+mount_root() {
+    need_dev "$1"
+    is_boot_disk "$1" && die "ez az ACT USB"
+    mkdir -p "$MNT"
+    mountpoint -q "$MNT" && die "$MNT foglalt (linuxfix umount)"
+    local mode=${2:-rw}
+    mount -o "$mode" "$1" "$MNT" || die "nem csatolhato: $1 (linuxfix fsck / luks / lvm)"
+    if [ ! -d "$MNT/etc" ]; then
+        local sub
+        for sub in @ root; do
+            if [ "$(blkid -o value -s TYPE "$1")" = btrfs ] && [ -d "$MNT/$sub/etc" ]; then
+                umount "$MNT"; mount -o "$mode,subvol=$sub" "$1" "$MNT" || die "subvol hiba"; break
+            fi
+        done
+    fi
+    [ -d "$MNT/etc" ] || { umount "$MNT"; die "ez nem Linux gyoker particio"; }
+}
+
+mount_fstab() {
+    [ -f "$MNT/etc/fstab" ] || return 0
+    local spec target fs opts _rest dev
+    while read -r spec target fs opts _rest; do
+        case $spec in ''|\#*) continue ;; esac
+        case $target in /boot|/boot/efi|/efi|/usr|/var|/home) ;; *) continue ;; esac
+        case $spec in
+            UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*) dev=$(blkid -t "${spec//\"/}" -o device | head -n1) ;;
+            *) dev=$spec ;;
+        esac
+        [ -b "$dev" ] || { warn "fstab: $target eszkoze nem talalhato ($spec)"; continue; }
+        local sub; sub=$(tr ',' '\n' <<<"$opts" | grep '^subvol=' | head -n1)
+        mount ${sub:+-o "$sub"} "$dev" "$MNT$target" || warn "nem csatolhato: $target"
+    done < <(sort -k2 "$MNT/etc/fstab")
+}
+
+prepare_chroot() {
+    mount_root "$1"
+    mount_fstab
+    local p
+    for p in dev proc sys run; do
+        mount --rbind "/$p" "$MNT/$p" && mount --make-rslave "$MNT/$p"
+    done
+    local rc="$MNT/etc/resolv.conf"
+    if [ -e "$rc" ] || [ -L "$rc" ]; then
+        # Egy korabbi, megszakadt futas mentését nem irjuk felul.
+        if [ -e "$rc.act-orig" ] || [ -L "$rc.act-orig" ]; then rm -f "$rc"; else mv "$rc" "$rc.act-orig"; fi
+        cp -L /etc/resolv.conf "$rc" 2>/dev/null || true
+    fi
+    trap umount_all EXIT
+}
+
+in_chroot() { chroot "$MNT" /usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"; }
+has() { in_chroot sh -c "command -v $1" >/dev/null 2>&1; }
+
+grub_fix() {
+    prepare_chroot "$1"
+    local gi=grub-install
+    has grub-install || { has grub2-install && gi=grub2-install; } || die "a rendszerben nincs GRUB"
+    if [ -d /sys/firmware/efi ]; then
+        local esp=""
+        local p; for p in /boot/efi /efi /boot; do
+            [ "$(findmnt -nro FSTYPE "$MNT$p" 2>/dev/null)" = vfat ] && { esp=$p; break; }
+        done
+        [ -n "$esp" ] || die "nem talaltam csatolt EFI particiot (fstab?). Csatold kezzel: linuxfix chroot"
+        if [ $gi = grub2-install ]; then
+            die "Fedora/RHEL UEFI: a chrootban futtasd: dnf reinstall 'grub2-efi*' 'shim*'  (linuxfix chroot $1)"
+        fi
+        mount -t efivarfs efivarfs "$MNT/sys/firmware/efi/efivars" 2>/dev/null || true
+        in_chroot $gi --target=x86_64-efi --efi-directory="$esp" --recheck || die "grub-install hiba"
+    else
+        local disk; disk=$(disks_of "$1" | head -n1)
+        info "BIOS mod: a GRUB a lemez elejere kerul: $disk"
+        [ "$(ask "Gepeld be a lemezt ($disk) a folytatashoz >")" = "$disk" ] || die "megszakitva"
+        in_chroot $gi --target=i386-pc --recheck "$disk" || die "grub-install hiba"
+    fi
+    if has update-grub; then in_chroot update-grub
+    elif has grub2-mkconfig; then in_chroot grub2-mkconfig -o /boot/grub2/grub.cfg
+    else in_chroot grub-mkconfig -o /boot/grub/grub.cfg; fi
+    ok "GRUB javitva."
+}
+
+initramfs() {
+    prepare_chroot "$1"
+    if   has update-initramfs; then in_chroot update-initramfs -u -k all
+    elif has mkinitcpio;       then in_chroot mkinitcpio -P
+    elif has dracut;           then in_chroot dracut --regenerate-all --force
+    else die "nem ismert initramfs eszkoz"; fi
+}
+
+fsck_cmd() {
+    need_dev "$1"
+    is_boot_disk "$1" && die "ez az ACT USB"
+    in_use "$1" && die "csatolva van: eloszor valaszd le"
+    warn "Javitas ir a lemezre. Hibas hardvernel (smart) elobb: clone"
+    case $(blkid -o value -s TYPE "$1") in
+        ext2|ext3|ext4) e2fsck -f "$1" ;;
+        xfs)   xfs_repair -n "$1"; yesno "Javitas (xfs_repair)?" && xfs_repair "$1" ;;
+        btrfs) btrfs check --readonly "$1" ;;
+        vfat)  fsck.vfat -n "$1"; yesno "Javitas?" && fsck.vfat -a "$1" ;;
+        exfat) fsck.exfat "$1" ;;
+        f2fs)  fsck.f2fs "$1" ;;
+        ntfs)  echo "NTFS: winfix ntfsfix $1" ;;
+        *)     die "nem tamogatott fajlrendszer" ;;
+    esac
+}
+
+btrfs_cmd() {
+    need_dev "$1"; need btrfs
+    if [ -z "${2:-}" ]; then btrfs check --readonly "$1"; return; fi
+    check_dest "$1" "$2"
+    btrfs restore -iv "$1" "$2"
+}
+
+backup() {
+    local dev=$1 dest=$2
+    need_dev "$dev"; [ -n "$dest" ] || die "linuxfix backup DEV CEL"
+    check_dest "$dev" "$dest"
+    mount_root "$dev" ro
+    trap umount_all EXIT
+    # /home gyakran kulon particio: csak olvashatoan csatoljuk, ha az fstab-ban van.
+    local spec hdev=""
+    spec=$(awk '$1!~/^#/ && $2=="/home"{print $1; exit}' "$MNT/etc/fstab" 2>/dev/null)
+    case $spec in
+        '') ;;
+        UUID=*|LABEL=*|PARTUUID=*) hdev=$(blkid -t "${spec//\"/}" -o device | head -n1) ;;
+        *) hdev=$spec ;;
+    esac
+    if [ -b "$hdev" ]; then
+        local sub; sub=$(awk '$2=="/home"{print $4; exit}' "$MNT/etc/fstab" | tr ',' '\n' | grep '^subvol=')
+        mount -o "ro${sub:+,$sub}" "$hdev" "$MNT/home" || warn "/home nem csatolhato"
+    fi
+    local d
+    for d in home root etc; do
+        [ -d "$MNT/$d" ] || continue
+        info "Mentes: /$d"
+        rsync -aH --info=progress2 "$MNT/$d/" "$dest/$d/" || warn "hibak a $d mentesekor"
+    done
+    ok "Kesz: $dest  (Linux jogosultsagokhoz ext4 cel ajanlott)"
+}
+
+cmd=${1:-help}; shift || true
+case $cmd in help|-h|--help) usage; exit 0 ;; esac
+need_root
+case $cmd in
+    list)      list ;;
+    chroot)    prepare_chroot "${1:-}"; info "Chroot: $MNT  (kilepes: exit)"; in_chroot /bin/bash ;;
+    grub)      grub_fix "${1:-}" ;;
+    passwd)    prepare_chroot "${1:-}"; in_chroot passwd "${2:-root}" ;;
+    initramfs) initramfs "${1:-}" ;;
+    fsck)      fsck_cmd "${1:-}" ;;
+    luks)      need_dev "${1:-}"; cryptsetup open "$1" "luks_$(basename "$1")" &&
+                 ok "/dev/mapper/luks_$(basename "$1")   (LVM eseten: linuxfix lvm)" ;;
+    lvm)       vgscan; vgchange -ay; lvs -o vg_name,lv_name,lv_size,lv_path ;;
+    raid)      conf=$(mktemp); { echo 'DEVICE partitions'; mdadm --examine --scan; } > "$conf"
+               mdadm --assemble --scan --readonly --config="$conf"; cat /proc/mdstat; rm -f "$conf" ;;
+    btrfs)     btrfs_cmd "${1:-}" "${2:-}" ;;
+    backup)    backup "${1:-}" "${2:-}" ;;
+    umount)    umount_all && ok "Levalasztva" ;;
+    *)         usage; exit 2 ;;
+esac

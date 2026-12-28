@@ -1,0 +1,133 @@
+#!/bin/bash
+# ACT macfix: macOS lemezek mentese es ellenorzese Linuxrol.
+. /usr/local/lib/act/common.sh
+MNT=${ACT_MAC_MNT:-/mnt/mac}
+
+usage() {
+    cat <<EOF
+macfix list                      Apple particiok keresese
+macfix volumes DEV               APFS kotetek listaja
+macfix mount DEV [KOTET_SZAM]    csak olvashato csatolas ide: $MNT
+                                 (titkositott APFS / FileVault: jelszot kerdez)
+macfix umount
+macfix backup DEV CEL [KOTET]    felhasznaloi mappak mentese
+macfix check DEV                 fajlrendszer ellenorzes (HFS+: javit, APFS: csak vizsgal)
+macfix corestorage DEV           regi FileVault 2 (CoreStorage + HFS+) feloldasa
+macfix dmg BE.dmg KI.img         DMG atalakitasa nyers keppe
+macfix info                      mit lehet es mit nem (T2, Apple Silicon)
+EOF
+}
+
+mac_info() {
+    cat <<EOF
+Intel Mac (T2 nelkul, kb. 2017-ig): az USB-rol bootolas altalaban mukodik (Option / Alt billentyu).
+Intel Mac T2 chippel (2018-2020): a Recovery > Startup Security Utility-ben engedelyezni kell
+  a kulso boot-ot. A belso SSD titkositasa a T2-hoz kotott, es a billentyuzet/SSD tamogatas
+  kulon (t2linux) kernelt igenyelhet; ez az ISO nem tartalmazza.
+Apple Silicon (M1 es ujabb): ez az x86 USB NEM indul el rajta.
+  Mentshez: macOS Recovery, Time Machine, vagy egy masik Mac-kel a "Share Disk" mod.
+APFS: Linuxrol csak megbizhatoan OLVASHATO. Javitas: Disk Utility / fsck_apfs macOS-ben.
+EOF
+}
+
+fstype_of() { blkid -o value -s TYPE "$1" 2>/dev/null; }
+
+list() {
+    lsblk -nrpo NAME,SIZE,FSTYPE,PARTTYPE | while IFS=' ' read -r dev size rest; do
+        case $rest in
+            *apfs*|*APFS*|*7c3457ef-0000-11aa-aa11-00306543ecac*) echo "  ${G}APFS${N}         $dev  $size" ;;
+            *hfsplus*) echo "  ${G}HFS+${N}         $dev  $size" ;;
+            *53746f72-6167-11aa-aa11-00306543ecac*) echo "  ${Y}CoreStorage${N}  $dev  $size  (macfix corestorage $dev)" ;;
+            *48465300-0000-11aa-aa11-00306543ecac*) echo "  ${G}Apple HFS${N}    $dev  $size" ;;
+        esac
+    done
+}
+
+mount_mac() {
+    local dev=$1 vol=${2:-0}
+    [ -n "$dev" ] || die "macfix mount DEV"
+    [ -b "$dev" ] || [ -f "$dev" ] || die "nincs ilyen: $dev"
+    mkdir -p "$MNT"
+    mountpoint -q "$MNT" && die "$MNT foglalt (macfix umount)"
+    if [ "$(fstype_of "$dev")" = hfsplus ]; then
+        mount -t hfsplus -o ro "$dev" "$MNT" || die "nem csatolhato"
+    else
+        need apfs-fuse
+        apfs-fuse -v "$vol" "$dev" "$MNT" || die "APFS csatolas sikertelen (kotet szam? jelszo?)"
+    fi
+    ok "Csatolva (csak olvashato): $MNT"
+}
+
+umount_mac() { umount "$MNT" 2>/dev/null || fusermount3 -u "$MNT"; }
+
+backup() {
+    local dev=$1 dest=$2 vol=${3:-}
+    [ -n "$dev" ] && [ -n "$dest" ] || die "macfix backup DEV CEL [KOTET]"
+    need rsync
+    check_dest "$dev" "$dest"
+    if [ -z "$vol" ] && [ "$(fstype_of "$dev")" != hfsplus ]; then
+        need apfsutil
+        apfsutil "$dev"
+        vol=$(ask "Kotet szama (a felhasznaloi adat altalaban a 'Data' koteten van):")
+        [[ $vol =~ ^[0-9]+$ ]] || die "megszakitva"
+    fi
+    mount_mac "$dev" "${vol:-0}"
+    local users=""
+    if   [ -d "$MNT/root/Users" ]; then users="$MNT/root/Users"
+    elif [ -d "$MNT/Users" ]; then users="$MNT/Users"; fi
+    [ -n "$users" ] || { umount_mac; die "ezen a koteten nincs Users mappa (macfix volumes $dev)"; }
+    mkdir -p "$ACT_LOG"
+    local log="$ACT_LOG/macbackup-$(date +%H%M%S).log"
+    info "Mentes: $users -> $dest/Users  (hibanaplo: $log)"
+    rsync -rt --info=progress2 --no-inc-recursive --exclude='/*/Library/Caches/' \
+        "$users/" "$dest/Users/" 2> >(tee "$log" >&2)
+    local rc=$?
+    umount_mac
+    if [ $rc = 0 ]; then ok "Kesz."; else warn "Hibakkal fejezodott be (kod $rc)."; fi
+}
+
+check() {
+    need_dev "$1"
+    in_use "$1" && die "valaszd le elobb"
+    is_boot_disk "$1" && die "ez az ACT USB"
+    case $(fstype_of "$1") in
+        hfsplus) need fsck.hfsplus
+                 warn "Ez IR a lemezre. Hibas hardvernel elobb klonozz."
+                 yesno "fsck.hfsplus -f $1 ?" && fsck.hfsplus -f "$1" ;;
+        apfs)    need apfsck
+                 info "Kiserleti, csak olvaso ellenorzes (a hibak nem feltetlenul valosak)."
+                 apfsck "$1" ;;
+        *) die "nem HFS+/APFS: $1" ;;
+    esac
+}
+
+corestorage() {
+    need_dev "$1"; need fvdemount
+    mkdir -p /mnt/fvde
+    local pw
+    read -r -s -p "FileVault jelszo vagy helyreallito kulcs: " pw; echo
+    local opt=-p
+    [[ $pw =~ ^([A-Z0-9]{4}-){5}[A-Z0-9]{4}$ ]] && opt=-r
+    fvdemount "$opt" "$pw" -X ro "$1" /mnt/fvde || die "nem sikerult"
+    ok "Feloldva: /mnt/fvde/fvde1   ->  mkdir -p $MNT && mount -t hfsplus -o ro,loop /mnt/fvde/fvde1 $MNT"
+}
+
+cmd=${1:-help}; shift || true
+case $cmd in
+    help|-h|--help) usage; exit 0 ;;
+    info) mac_info; exit 0 ;;
+esac
+need_root
+case $cmd in
+    list)        list ;;
+    volumes)     need apfsutil; apfsutil "${1:?eszkoz kell}" ;;
+    mount)       mount_mac "${1:-}" "${2:-0}" ;;
+    umount)      umount_mac && ok "Levalasztva" ;;
+    backup)      backup "${1:-}" "${2:-}" "${3:-}" ;;
+    check)       check "${1:-}" ;;
+    corestorage) corestorage "${1:-}" ;;
+    dmg)         need dmg2img; [ -f "${1:-}" ] && [ -n "${2:-}" ] || die "macfix dmg BE.dmg KI.img"
+                 [ -e "$2" ] && die "a kimenet mar letezik: $2"
+                 dmg2img "$1" "$2" ;;
+    *)           usage; exit 2 ;;
+esac

@@ -1,0 +1,5 @@
+out/
+*.iso
+*.log
+tools/
+build-error.txt

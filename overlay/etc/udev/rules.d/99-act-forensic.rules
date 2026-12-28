@@ -1,0 +1,3 @@
+# act.forensic=1 kernel parameter eseten minden uj blokkeszkoz csak olvashato.
+SUBSYSTEM=="block", ACTION=="add", IMPORT{cmdline}="act.forensic"
+SUBSYSTEM=="block", ACTION=="add", ENV{act.forensic}=="1", KERNEL!="loop*|ram*|zram*|dm-*", RUN+="/usr/sbin/blockdev --setro /dev/%k"

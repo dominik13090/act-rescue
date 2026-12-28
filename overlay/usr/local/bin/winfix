@@ -1,0 +1,265 @@
+#!/bin/bash
+# ACT winfix: Windows javito es mento eszkozok.
+. /usr/local/lib/act/common.sh
+MNT=${ACT_WIN_MNT:-/mnt/win}
+
+usage() {
+    cat <<EOF
+winfix list                          Windows, EFI es BitLocker particiok keresese
+winfix mount DEV [rw]                csatolas ide: $MNT (alapbol csak olvashato)
+winfix umount
+winfix unlock DEV                    BitLocker feloldas (jelszo vagy helyreallito kulcs)
+winfix backup DEV CEL                felhasznaloi mappak mentese
+winfix undelete DEV [CEL] [MINTA]    torolt NTFS fajlok (pl. MINTA='*.docx')
+winfix password DEV                  helyi fiok jelszo torlese / fiok engedelyezese
+winfix ntfsfix DEV                   alap NTFS javitas (nem helyettesiti a chkdsk-t)
+winfix dehibernate DEV               hibernalas / gyorsinditas fajl eltavolitasa
+winfix bootfix                       Windows UEFI boot bejegyzes visszaallitasa
+winfix mbr LEMEZ                     altalanos MBR boot kod (csak regi BIOS/MBR rendszer)
+winfix activate DEV                  MBR particio aktivva tetele
+winfix reg DEV [SYSTEM|SOFTWARE|SAM] registry bongeszes (csak olvasas)
+winfix events DEV CEL                esemenynaplok exportalasa szovegbe
+EOF
+}
+
+mount_win() { # eszkoz, ro|rw
+    need_dev "$1"
+    mkdir -p "$MNT"
+    mountpoint -q "$MNT" && die "$MNT mar foglalt (winfix umount)"
+    local opts=ro
+    [ "$2" = rw ] && opts=rw
+    mount -t ntfs-3g -o "$opts" "$1" "$MNT" || die "nem csatolhato: $1 (BitLocker? -> winfix unlock)"
+    if [ "$2" = rw ] && findmnt -nro OPTIONS "$MNT" | grep -qE '(^|,)ro(,|$)'; then
+        umount "$MNT"
+        die "csak olvashatoan csatolhato (hibernalt / gyorsinditas). Lasd: winfix dehibernate $1"
+    fi
+}
+
+temp_mount() { # eszkoz, tipus -> kiirja a csatolasi pontot
+    local d; d=$(mktemp -d /tmp/act-probe.XXXXXX)
+    if mount -t "$2" -o ro "$1" "$d" 2>/dev/null; then echo "$d"; else rmdir "$d"; return 1; fi
+}
+temp_umount() { umount "$1" 2>/dev/null; rmdir "$1" 2>/dev/null; }
+
+list() {
+    info "Particiok vizsgalata..."
+    local dev type d
+    while read -r dev type; do
+        case $type in
+            BitLocker) echo "  ${Y}BitLocker${N}  $dev   (winfix unlock $dev)" ;;
+            ntfs)
+                if d=$(mounted_at "$dev") && [ -n "$d" ]; then
+                    ci_path "$d" Windows/System32/config >/dev/null && echo "  ${G}Windows${N}    $dev   (csatolva: $d)"
+                elif d=$(temp_mount "$dev" ntfs-3g); then
+                    if ci_path "$d" Windows/System32/config >/dev/null; then
+                        echo "  ${G}Windows${N}    $dev   felhasznalok: $(ls "$(ci_path "$d" Users)" 2>/dev/null | grep -viE '^(public|default|default user|all users|desktop.ini)$' | tr '\n' ' ')"
+                    else
+                        echo "  NTFS adat  $dev"
+                    fi
+                    temp_umount "$d"
+                else
+                    echo "  ${R}NTFS hibas${N} $dev   (nem csatolhato)"
+                fi ;;
+            vfat)
+                if d=$(temp_mount "$dev" vfat); then
+                    ci_path "$d" EFI/Microsoft/Boot/bootmgfw.efi >/dev/null && echo "  ${C}EFI+Windows boot${N} $dev"
+                    temp_umount "$d"
+                fi ;;
+        esac
+    done < <(lsblk -nrpo NAME,FSTYPE | awk 'NF==2')
+}
+
+unlock() {
+    need_dev "$1"
+    local name; name="bitlk_$(basename "$1")"
+    info "Ird be a BitLocker jelszot VAGY a 48 jegyu helyreallito kulcsot (kotojelekkel)."
+    cryptsetup open --type bitlk --readonly "$1" "$name" || die "nem sikerult feloldani"
+    ok "Feloldva (csak olvashato): /dev/mapper/$name"
+    echo "   winfix mount /dev/mapper/$name     winfix backup /dev/mapper/$name /mnt/kulso"
+}
+
+backup() {
+    local dev=$1 dest=$2
+    need_dev "$dev"; [ -n "$dest" ] || die "winfix backup DEV CEL"
+    need rsync
+    check_dest "$dev" "$dest"
+    local d mine=0
+    d=$(mounted_at "$dev")
+    if [ -z "$d" ]; then mount_win "$dev" ro; d=$MNT; mine=1; fi
+    local users; users=$(ci_path "$d" Users) || die "nincs Users mappa"
+    mkdir -p "$ACT_LOG"
+    local log="$ACT_LOG/winbackup-$(date +%H%M%S).log"
+    info "Mentes: $users -> $dest/Users   (hibanaplo: $log)"
+    rsync -rt --info=progress2 --no-inc-recursive \
+        --exclude='/*/AppData/Local/Temp/' --exclude='/*/AppData/Local/Microsoft/Windows/INetCache/' \
+        --exclude='/All Users' --exclude='/Default User' \
+        "$users/" "$dest/Users/" 2> >(tee "$log" >&2)
+    local rc=$?
+    [ $mine = 1 ] && umount "$MNT"
+    if [ $rc = 0 ]; then ok "Kesz."; else warn "Befejezodott hibakkal (kod $rc), nezd meg a naplot."; fi
+}
+
+undelete() {
+    local dev=$1 dest=${2:-} pat=${3:-*}
+    need_dev "$dev"; need ntfsundelete
+    in_use "$dev" && die "valaszd le elobb: $dev (ne irjon ra semmi)"
+    if [ -z "$dest" ]; then
+        ntfsundelete "$dev" --scan --match "$pat" | less -S
+        echo "Visszaallitas: winfix undelete $dev /mnt/kulso/mentett '$pat'"
+        return
+    fi
+    check_dest "$dev" "$dest"
+    ntfsundelete "$dev" --undelete --match "$pat" --percentage 50 --destination "$dest"
+}
+
+password() {
+    local dev=$1
+    need_dev "$dev"; need chntpw
+    is_boot_disk "$dev" && die "ez az ACT USB"
+    warn "Csak sajat, vagy engedellyel kezelt gepen hasznald."
+    warn "Microsoft-fiok jelszavat NEM allitja vissza; EFS-sel titkositott fajlok elveszhetnek."
+    mount_win "$dev" rw
+    local sam
+    if ! sam=$(ci_path "$MNT" Windows/System32/config/SAM); then
+        umount "$MNT"; die "nincs SAM fajl"
+    fi
+    mkdir -p "$ACT_LOG"
+    local bak="$sam.act-backup-$(date +%Y%m%d%H%M%S)"
+    cp "$sam" "$bak" || { umount "$MNT"; die "a SAM biztonsagi masolata nem sikerult"; }
+    ok "Biztonsagi masolat: $bak"
+    chntpw -l "$sam"
+    local user; user=$(ask "Felhasznalonev (ures = megse):")
+    [ -n "$user" ] && chntpw -u "$user" "$sam"
+    sync; umount "$MNT"
+}
+
+ntfsfix_cmd() {
+    need_dev "$1"; need ntfsfix
+    is_boot_disk "$1" && die "ez az ACT USB"
+    in_use "$1" && die "valaszd le elobb"
+    warn "Hibas (hardver) lemezen elobb klonozz! (smart, clone)"
+    yesno "ntfsfix futtatasa: $1 ?" || return
+    ntfsfix -d "$1"
+    echo "Ezutan Windowsban: chkdsk /f"
+}
+
+dehibernate() {
+    need_dev "$1"
+    is_boot_disk "$1" && die "ez az ACT USB"
+    warn "A hibernalt munkamenet (nem mentett adatok) elvesz."
+    yesno "Folytatod?" || return
+    mkdir -p "$MNT"
+    mount -t ntfs-3g -o remove_hiberfile "$1" "$MNT" || die "nem sikerult"
+    sync; umount "$MNT"; ok "Hibernacios fajl eltavolitva."
+}
+
+bootfix() {
+    need efibootmgr
+    [ -d /sys/firmware/efi ] || die "BIOS modban fut. Indits UEFI modban, vagy regi rendszernel: winfix mbr"
+    local dev d found=0 disk partn
+    for dev in $(lsblk -nrpo NAME,FSTYPE | awk '$2=="vfat"{print $1}'); do
+        is_boot_disk "$dev" && continue
+        d=$(mktemp -d /tmp/act-esp.XXXXXX)
+        if ! mount -t vfat "$dev" "$d" 2>/dev/null; then rmdir "$d"; continue; fi
+        local mgr
+        if mgr=$(ci_path "$d" EFI/Microsoft/Boot/bootmgfw.efi); then
+            found=1
+            info "Windows Boot Manager: $dev"
+            disk=$(disks_of "$dev" | head -n1)
+            partn=$(lsblk -dnro PARTN "$dev")
+            if efibootmgr | grep -qi 'Windows Boot Manager'; then
+                echo "  Mar van NVRAM bejegyzes (efibootmgr -v); a sorrendet az efibootmgr -o allitja."
+            fi
+            if yesno "  Uj 'Windows Boot Manager (ACT)' bejegyzes keszuljon?"; then
+                efibootmgr -c -d "$disk" -p "$partn" -L "Windows Boot Manager (ACT)" \
+                    -l '\EFI\Microsoft\Boot\bootmgfw.efi' && ok "Bejegyzes letrehozva."
+            fi
+            if yesno "  Tartalek (EFI/BOOT/BOOTX64.EFI) is legyen a Windows bootloader?"; then
+                local dir fb
+                dir=$(ci_path "$d" EFI/BOOT) || { dir="$d/EFI/BOOT"; mkdir -p "$dir"; }
+                if fb=$(ci_path "$dir" BOOTX64.EFI); then
+                    cp "$fb" "$fb.act-backup-$(date +%Y%m%d%H%M%S)"
+                else
+                    fb="$dir/BOOTX64.EFI"
+                fi
+                cp "$mgr" "$fb" && ok "Masolva: $fb"
+            fi
+        fi
+        sync; umount "$d"; rmdir "$d"
+    done
+    [ $found = 1 ] || warn "Nem talaltam bootmgfw.efi-t. A boot fajlokat Windows telepitorol: bcdboot C:\\Windows"
+}
+
+mbr() {
+    local disk=$1 code=/usr/lib/syslinux/mbr/mbr.bin
+    need_dev "$disk"
+    [ "$(lsblk -dnro TYPE "$disk")" = disk ] || die "teljes lemezt adj meg, pl. /dev/sda"
+    [ "$(lsblk -dnro PTTYPE "$disk")" = dos ] || die "ez nem MBR particios tablas lemez"
+    [ -f "$code" ] || die "hianyzik: $code (syslinux-common)"
+    is_boot_disk "$disk" && die "ez az ACT USB"
+    mkdir -p "$ACT_LOG"
+    local bak="$ACT_LOG/mbr-$(basename "$disk")-$(date +%Y%m%d%H%M%S).bin"
+    dd if="$disk" of="$bak" bs=512 count=1 status=none || die "mentes sikertelen"
+    ok "Regi MBR mentve: $bak  (masold kulso lemezre!)"
+    warn "A boot kod (elso 440 bajt) felulirodik; a particios tabla nem valtozik."
+    [ "$(ask "Gepeld be: $disk >")" = "$disk" ] || die "megszakitva"
+    dd if="$code" of="$disk" bs=440 count=1 conv=notrunc status=none && ok "Kesz. Legyen aktiv particio: winfix activate DEV"
+}
+
+activate() {
+    need_dev "$1"
+    local disk partn
+    disk=$(disks_of "$1" | head -n1); partn=$(lsblk -dnro PARTN "$1")
+    [ -n "$partn" ] || die "particiot adj meg"
+    [ "$(lsblk -dnro PTTYPE "$disk")" = dos ] || die "csak MBR lemezen"
+    is_boot_disk "$disk" && die "ez az ACT USB"
+    parted -s "$disk" set "$partn" boot on && ok "$1 aktiv"
+}
+
+reg() {
+    local dev=$1 hive=${2:-SYSTEM} d mine=0 f
+    need_dev "$dev"; need hivexsh
+    d=$(mounted_at "$dev"); [ -n "$d" ] || { mount_win "$dev" ro; d=$MNT; mine=1; }
+    if f=$(ci_path "$d" "Windows/System32/config/$hive"); then
+        echo "Parancsok: ls, cd KULCS, lsval, quit"
+        hivexsh "$f"
+    else
+        warn "nincs ilyen hive: $hive"
+    fi
+    [ $mine = 1 ] && umount "$MNT"
+}
+
+events() {
+    local dev=$1 dest=$2 d mine=0 logs f
+    need_dev "$dev"; need evtxexport; [ -n "$dest" ] || die "winfix events DEV CEL"
+    check_dest "$dev" "$dest"
+    d=$(mounted_at "$dev"); [ -n "$d" ] || { mount_win "$dev" ro; d=$MNT; mine=1; }
+    logs=$(ci_path "$d" Windows/System32/winevt/Logs) || die "nincsenek naplok"
+    for f in System Application Security; do
+        [ -f "$logs/$f.evtx" ] && evtxexport "$logs/$f.evtx" > "$dest/$f.txt" && ok "$dest/$f.txt"
+    done
+    [ $mine = 1 ] && umount "$MNT"
+}
+
+cmd=${1:-help}; shift || true
+case $cmd in
+    help|-h|--help) usage; exit 0 ;;
+esac
+need_root
+case $cmd in
+    list)        list ;;
+    mount)       mount_win "${1:-}" "${2:-ro}" && ok "Csatolva: $MNT" ;;
+    umount)      umount "$MNT" && ok "Levalasztva" ;;
+    unlock)      unlock "${1:-}" ;;
+    backup)      backup "${1:-}" "${2:-}" ;;
+    undelete)    undelete "${1:-}" "${2:-}" "${3:-*}" ;;
+    password)    password "${1:-}" ;;
+    ntfsfix)     ntfsfix_cmd "${1:-}" ;;
+    dehibernate) dehibernate "${1:-}" ;;
+    bootfix)     bootfix ;;
+    mbr)         mbr "${1:-}" ;;
+    activate)    activate "${1:-}" ;;
+    reg)         reg "${1:-}" "${2:-SYSTEM}" ;;
+    events)      events "${1:-}" "${2:-}" ;;
+    *)           usage; exit 2 ;;
+esac

@@ -1,0 +1,45 @@
+# Extra eszkozok. Ami nem elerheto, azt a build kihagyja (missing-packages.txt).
+
+# --- HDD / SSD / hardver ---
+hdparm sdparm lsscsi sg3-utils fio f3 iotop nwipe memtester memtest86+ stress-ng
+lm-sensors inxi hwinfo lshw dmidecode
+
+# --- Adatmentes ---
+testdisk gddrescue safecopy foremost scalpel sleuthkit extundelete ext4magic recoverjpeg
+
+# --- Klonozas / kepfajl ---
+partclone fsarchiver pigz
+
+# --- Fajlrendszerek ---
+btrfs-progs xfsprogs f2fs-tools jfsutils reiserfsprogs nilfs-tools udftools squashfs-tools
+
+# --- Windows ---
+chntpw dislocker libbde-utils libvshadow-utils libevtx-utils wimtools libhivex-bin syslinux-common
+
+# --- macOS ---
+hfsprogs hfsutils apfsprogs libfvde-utils dmg2img fuse3
+
+# --- Linux boot javitas ---
+os-prober grub-common grub2-common grub-efi-amd64-bin grub-pc-bin
+
+# --- Halozat ---
+network-manager wpasupplicant iw wireless-regdb rfkill openssh-client openssh-server
+cifs-utils nfs-common smbclient curl wget nmap tcpdump iperf3 ethtool
+bind9-dnsutils iputils-ping traceroute rclone lftp
+
+# --- Shell / fajlkezeles ---
+mc tmux screen gpm htop btop ncdu tree zip unzip p7zip-full unar vim-tiny hexedit
+
+# --- Virusirtas ---
+clamav clamav-freshclam
+
+# --- Firmware ---
+firmware-linux firmware-linux-nonfree firmware-misc-nonfree firmware-iwlwifi
+firmware-realtek firmware-atheros firmware-brcm80211 firmware-mediatek
+firmware-amd-graphics intel-microcode amd64-microcode
+
+# --- Alkalmazas-alapu GUI (nincs asztali kornyezet) ---
+xserver-xorg xinit openbox xterm dbus-x11 x11-xserver-utils x11-xkb-utils
+python3-tk fonts-dejavu adwaita-icon-theme
+gparted gsmartcontrol gnome-disk-utility pcmanfm mousepad firefox-esr
+baobab ghex ristretto evince wireshark

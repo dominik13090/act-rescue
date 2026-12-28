@@ -1,0 +1,17 @@
+#!/bin/bash
+# X session: openbox (keret nelkul, teljes kepernyo) + egyetlen alkalmazas.
+# Ha a Ctrl+Esc bezarja az openboxot, vagy az alkalmazas kilep, az X leall.
+XKBLAYOUT=hu
+[ -r /etc/default/keyboard ] && . /etc/default/keyboard
+setxkbmap "$XKBLAYOUT" 2>/dev/null
+xsetroot -solid '#101820' 2>/dev/null
+
+openbox --sm-disable --config-file /etc/act/openbox.xml &
+wm=$!
+sleep 0.5
+"$@" &
+app=$!
+
+wait -n "$wm" "$app"
+kill "$app" "$wm" 2>/dev/null
+exit 0

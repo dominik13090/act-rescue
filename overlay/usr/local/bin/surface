@@ -1,0 +1,10 @@
+#!/bin/bash
+# surface LEMEZ : csak olvaso felulet-teszt (nem ir a lemezre).
+. /usr/local/lib/act/common.sh
+need_dev "${1:-}"; need badblocks
+mkdir -p "$ACT_LOG"
+out="$ACT_LOG/badblocks-$(basename "$1").txt"
+warn "Haldoklo lemezt ne teszteld elobb: mentsd az adatot (clone)."
+badblocks -sv -b 4096 -o "$out" "$1" || die "badblocks hiba"
+n=$(wc -l < "$out")
+if [ "$n" = 0 ]; then ok "Nem talaltam hibas blokkot."; else warn "$n hibas blokk, lista: $out"; fi

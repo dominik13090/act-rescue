@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""ACT smart: S.M.A.R.T. osszefoglalo es ontesztek.
+
+  smart                      minden lemez attekintese
+  smart info  /dev/sda       teljes smartctl -x
+  smart test  /dev/sda [short|long|conveyance]
+  smart log   /dev/sda       onteszt es hibanaplo
+  smart save  [MAPPA]        minden lemez reszletes jelentese fajlba
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+COLOR = sys.stdout.isatty()
+
+
+def paint(text, code):
+    return f"\033[{code}m{text}\033[0m" if COLOR else text
+
+
+def smartctl(args):
+    return subprocess.run(["smartctl"] + args, capture_output=True, text=True)
+
+
+def scan():
+    out = smartctl(["--scan-open", "--json"]).stdout
+    try:
+        devs = json.loads(out).get("devices", [])
+    except json.JSONDecodeError:
+        return []
+    return [(d["name"], d.get("type")) for d in devs]
+
+
+def read(dev, dtype=None):
+    args = ["-a", "--json"] + (["-d", dtype] if dtype else []) + [dev]
+    try:
+        return json.loads(smartctl(args).stdout)
+    except json.JSONDecodeError:
+        return {}
+
+
+def assess(data):
+    """(szint, okok): 0 = rendben, 1 = figyelmeztetes, 2 = kritikus, -1 = nincs adat."""
+    level, why = 0, []
+
+    def bump(lvl, msg):
+        nonlocal level
+        level = max(level, lvl)
+        why.append(msg)
+
+    passed = data.get("smart_status", {}).get("passed")
+    attrs = {a["id"]: a for a in data.get("ata_smart_attributes", {}).get("table", [])}
+    nvme = data.get("nvme_smart_health_information_log", {})
+    if passed is None and not attrs and not nvme:
+        return -1, ["a lemez nem ad SMART adatot (USB atalakito?)"]
+    if passed is False:
+        bump(2, "SMART onertekeles: BUKOTT")
+
+    def raw(i):
+        return attrs.get(i, {}).get("raw", {}).get("value", 0)
+
+    for ident, name in ((5, "athelyezett szektor"), (197, "fuggo szektor"),
+                        (198, "javithatatlan szektor")):
+        value = raw(ident)
+        if value:
+            bump(2 if value > 50 or ident == 198 else 1, f"{name}: {value}")
+    if raw(199):
+        bump(1, f"CRC hiba (kabel?): {raw(199)}")
+
+    if nvme:
+        if nvme.get("critical_warning"):
+            bump(2, f"NVMe kritikus jelzes: {nvme['critical_warning']}")
+        if nvme.get("media_errors"):
+            bump(1, f"adathordozo hiba: {nvme['media_errors']}")
+        used = nvme.get("percentage_used", 0)
+        if used >= 90:
+            bump(2 if used >= 100 else 1, f"elhasznaltsag: {used}%")
+        if nvme.get("available_spare", 100) < nvme.get("available_spare_threshold", 0):
+            bump(2, "tartalek blokkok a kuszob alatt")
+
+    temp = data.get("temperature", {}).get("current")
+    if temp and temp >= 60:
+        bump(1, f"magas homerseklet: {temp} C")
+    return level, why
+
+
+def overview():
+    devices = scan()
+    if not devices:
+        print("Nem talaltam SMART-kepes lemezt (root jog? USB atalakito?).")
+        return 1
+    worst = 0
+    for dev, dtype in devices:
+        data = read(dev, dtype)
+        level, why = assess(data)
+        worst = max(worst, level)
+        label = {-1: paint("NINCS ADAT", "1;33"), 0: paint("RENDBEN", "1;32"),
+                 1: paint("FIGYELMEZTETES", "1;33"), 2: paint("KRITIKUS", "1;31")}[level]
+        size = data.get("user_capacity", {}).get("bytes", 0) / 1e9
+        rpm = data.get("rotation_rate")
+        if dtype == "nvme" or "nvme_smart_health_information_log" in data:
+            kind = "NVMe SSD"
+        elif rpm == 0:
+            kind = "SSD"
+        elif rpm:
+            kind = f"HDD {rpm} rpm"
+        else:
+            kind = "?"
+        print(f"\n{paint(dev, '1;36')}  {data.get('model_name', '?')}  {size:.0f} GB  {kind}  [{label}]")
+        temp = data.get("temperature", {}).get("current", "?")
+        hours = data.get("power_on_time", {}).get("hours", "?")
+        print(f"    homerseklet: {temp} C   uzemora: {hours}   sorozatszam: {data.get('serial_number', '?')}")
+        for reason in why:
+            print(f"    - {reason}")
+        if level == 2:
+            print(paint("    >> Mentsd az adatot MOST: clone disk ... (ne futtass fsck-t)", "1;31"))
+    print("\nReszletek: smart info /dev/...   Hosszu onteszt: smart test /dev/... long")
+    return 2 if worst == 2 else 0
+
+
+def save(folder):
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, time.strftime("smart-%Y%m%d-%H%M%S.txt"))
+    with open(path, "w") as fh:
+        for dev, dtype in scan():
+            fh.write(f"===== {dev} =====\n")
+            fh.write(smartctl(["-x"] + (["-d", dtype] if dtype else []) + [dev]).stdout)
+    print(f"Mentve: {path}")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] == "scan":
+        return overview()
+    cmd = argv[0]
+    if cmd == "save":
+        return save(argv[1] if len(argv) > 1 else "/root/act-logs")
+    if cmd in ("info", "test", "log") and len(argv) >= 2:
+        dev = argv[1]
+        if cmd == "info":
+            args = ["-x", dev]
+        elif cmd == "log":
+            args = ["-l", "selftest", "-l", "error", dev]
+        else:
+            kind = argv[2] if len(argv) > 2 else "short"
+            if kind not in ("short", "long", "conveyance"):
+                print("teszt tipus: short | long | conveyance")
+                return 2
+            args = ["-t", kind, dev]
+        return subprocess.run(["smartctl"] + args).returncode
+    print(__doc__)
+    return 0 if cmd in ("help", "-h", "--help") else 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except FileNotFoundError:
+        sys.exit("hianyzik a smartctl (smartmontools)")
+    except KeyboardInterrupt:
+        sys.exit(130)

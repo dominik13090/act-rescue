@@ -1,0 +1,11 @@
+#!/bin/bash
+# forensic ro|rw|status [ESZKOZ] : irasvedelem be/ki (szoftveres, nem hardveres write blocker)
+. /usr/local/lib/act/common.sh
+case ${1:-status} in
+    status) lsblk -o NAME,SIZE,TYPE,RO,FSTYPE,LABEL ;;
+    ro|rw)
+        need_root; need_dev "${2:-}"
+        while read -r d; do blockdev "--set${1}" "$d" || die "sikertelen: $d"; done < <(lsblk -nrpo NAME "$2")
+        ok "$2: $1" ;;
+    *) die "forensic ro|rw|status [ESZKOZ]" ;;
+esac

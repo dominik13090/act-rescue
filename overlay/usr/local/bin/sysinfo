@@ -1,0 +1,10 @@
+#!/bin/bash
+# sysinfo : rovid gep-osszefoglalo
+. /usr/local/lib/act/common.sh
+info "Gep:    $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null) $(cat /sys/class/dmi/id/product_name 2>/dev/null)"
+info "BIOS:   $(cat /sys/class/dmi/id/bios_version 2>/dev/null)  mod: $([ -d /sys/firmware/efi ] && echo UEFI || echo BIOS)"
+info "CPU:    $(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo | head -n1) ($(nproc) szal)"
+info "RAM:    $(free -h | awk '/^Mem/{print $2}')"
+info "Kernel: $(uname -r)"
+echo; lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MODEL
+echo; ip -br a 2>/dev/null

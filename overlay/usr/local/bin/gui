@@ -1,0 +1,44 @@
+#!/bin/bash
+# gui: egyetlen alkalmazas teljes kepernyon, asztali kornyezet nelkul.
+# Kilepes vissza az ACT shellbe: Ctrl+Esc
+. /usr/local/lib/act/common.sh
+
+declare -A APPS=(
+    [browser]=firefox-esr [files]=pcmanfm [disks]=gnome-disks [partitions]=gparted
+    [smart]=gsmartcontrol [editor]=mousepad [hex]=ghex [usage]=baobab
+    [net]=wireshark [photos]=ristretto [pdf]=evince [terminal]=xterm
+)
+
+list() {
+    local k
+    for k in "${!APPS[@]}"; do
+        if command -v "${APPS[$k]}" >/dev/null 2>&1; then echo "  gui $k   (${APPS[$k]})"; fi
+    done | sort
+}
+
+case ${1:-} in
+    list) list; exit 0 ;;
+    -h|--help|help) echo "gui            alkalmazas-indito"; list; echo "gui PARANCS    tetszoleges X program"; exit 0 ;;
+    '') cmd=(/usr/local/lib/act/gui-launcher.py) ;;
+    *)  if [ -n "${APPS[$1]:-}" ]; then cmd=("${APPS[$1]}" "${@:2}"); else cmd=("$@"); fi ;;
+esac
+
+need xinit; need openbox
+command -v "${cmd[0]}" >/dev/null 2>&1 || die "nincs ilyen program: ${cmd[0]}  (gui list)"
+
+# Ha mar a GUI-n belul vagyunk, egyszeruen inditjuk.
+[ -n "${DISPLAY:-}" ] && exec "${cmd[@]}"
+
+vt=$(fgconsole 2>/dev/null) || die "a GUI csak a gep kepernyojen indithato (nem SSH-bol)"
+mkdir -p "$ACT_LOG"
+log=$ACT_LOG/gui.log
+xinit /usr/bin/dbus-run-session /usr/local/lib/act/gui-session "${cmd[@]}" \
+    -- :0 "vt$vt" -nolisten tcp >"$log" 2>&1
+rc=$?
+clear
+if [ $rc -ne 0 ]; then
+    warn "A grafikus felulet hibaval lepett ki. Naplo: $log"
+    echo "Ha nem indul el: ujrainditas a 'Biztonsagos grafika' menuponttal."
+    tail -n 5 "$log"
+fi
+exit $rc

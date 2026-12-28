@@ -1,0 +1,12 @@
+#!/bin/bash
+# kb [hu|us|de|ro|sk|...] : billentyuzet kiosztas (konzol es GUI)
+. /usr/local/lib/act/common.sh
+f=/etc/default/keyboard
+if [ -z "${1:-}" ]; then
+    grep XKBLAYOUT "$f"; exit 0
+fi
+[[ $1 =~ ^[a-z]{2,3}$ ]] || die "pl.: kb hu, kb us"
+[ -e "/usr/share/X11/xkb/symbols/$1" ] || die "ismeretlen kiosztas: $1"
+sed -i "s/^XKBLAYOUT=.*/XKBLAYOUT=\"$1\"/" "$f"
+[ -n "${DISPLAY:-}" ] && setxkbmap "$1"
+setupcon --keyboard-only --force && ok "Billentyuzet: $1"

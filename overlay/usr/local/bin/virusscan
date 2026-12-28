@@ -1,0 +1,13 @@
+#!/bin/bash
+# virusscan MAPPA : ClamAV ellenorzes (nem torol semmit)
+. /usr/local/lib/act/common.sh
+[ -d "${1:-}" ] || die "hasznalat: virusscan /mnt/win"
+need clamscan
+if ! ls /var/lib/clamav/*.c?d >/dev/null 2>&1; then
+    info "Virusadatbazis letoltese (internet kell: nmtui)..."
+    need freshclam; freshclam || die "nem sikerult letolteni"
+fi
+mkdir -p "$ACT_LOG"
+log="$ACT_LOG/virusscan-$(date +%H%M%S).log"
+clamscan -r -i --cross-fs=no --log="$log" "$1"
+echo "Naplo: $log"

@@ -1,0 +1,11 @@
+#!/bin/bash
+# share //SZERVER/MEGOSZTAS [FELHASZNALO] : halozati mappa csatolasa (menteshez)
+. /usr/local/lib/act/common.sh
+[[ ${1:-} == //*/* ]] || die "hasznalat: share //192.168.1.10/mentes [felhasznalo]"
+need mount.cifs; need_root
+mkdir -p /mnt/share
+if [ -n "${2:-}" ]; then
+    mount -t cifs "$1" /mnt/share -o "username=$2"
+else
+    mount -t cifs "$1" /mnt/share -o guest
+fi && ok "Csatolva: /mnt/share"

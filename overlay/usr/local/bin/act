@@ -1,0 +1,183 @@
+#!/bin/bash
+# ACT fo parancs: sugo, menu, diagnosztika.
+. /usr/local/lib/act/common.sh
+
+forensic_on() { grep -qw 'act.forensic=1' /proc/cmdline 2>/dev/null; }
+
+banner() {
+    cat <<EOF
+${C}
+     █████╗  ██████╗████████╗
+    ██╔══██╗██╔════╝╚══██╔══╝
+    ███████║██║        ██║      Advanced Computer Tool
+    ██╔══██║██║        ██║      Windows · Linux · macOS mentorendszer
+    ██║  ██║╚██████╗   ██║
+    ╚═╝  ╚═╝ ╚═════╝   ╚═╝${N}
+
+  ${G}act${N}        osszes eszkoz       ${G}act guide${N}   hibakereso utmutato
+  ${G}act menu${N}   szoveges menu       ${G}gui${N}         grafikus appok (kilepes: Ctrl+Esc)
+EOF
+    forensic_on && echo "  ${Y}FORENSIC MOD: a lemezek csak olvashatok.${N}"
+    echo
+}
+
+help_all() {
+    cat <<EOF
+${C}== LEMEZ / PARTICIO ==${N}
+  diskpart (dp)        Windows-szeru particiokezelo (list disk, select, clean, format...)
+  cfdisk, cgdisk       menus particio szerkesztok        parted, fdisk, sgdisk
+  lsblk -f, blkid      lemezek, fajlrendszerek
+  gui partitions       GParted (atmeretezes, mozgatas)
+
+${C}== HDD / SSD / HARDVER ==${N}
+  smart                S.M.A.R.T. osszefoglalo minden lemezrol
+  smart info|test|log  reszletek, onteszt                 nvme, hdparm, sdparm
+  surface /dev/sdX     csak olvaso felulet-teszt (badblocks)
+  f3probe              hamis kapacitasu pendrive teszt    fio  (sebesseg)
+  nwipe                biztonsagos torles (MINDENT TOROL)
+  sysinfo              gep osszefoglalo                   sensors, memtester, stress-ng
+
+${C}== ADATMENTES ==${N}
+  testdisk             elveszett particiok, boot szektor
+  photorec             torolt fajlok barmilyen lemezrol
+  clone                lemez/particio klonozas hibas lemezrol (ddrescue)
+  foremost, scalpel, extundelete, ext4magic, fls/icat (sleuthkit)
+
+${C}== WINDOWS ==${N}
+  winfix               jelszo, boot, NTFS, BitLocker, mentes, torolt fajlok
+  wimlib-imagex        WIM kepek          hivexsh   registry          evtxexport  naplok
+
+${C}== MACOS ==${N}
+  macfix               APFS/HFS+ csatolas, FileVault, mentes, DMG
+
+${C}== LINUX ==${N}
+  linuxfix             chroot, GRUB, jelszo, initramfs, fsck, LUKS, LVM, RAID, btrfs
+
+${C}== MASOLAS / FAJLOK ==${N}
+  acopy, acut, apaste, aclip    fajl vagolap a shellben
+  datasave FORRAS CEL           hibaturo masolas naploval
+  mc                            ketpaneles fajlkezelo      tmux  (copy mode: Ctrl+b [)
+  share //szerver/mappa         Windows/Samba megosztas csatolasa
+
+${C}== HALOZAT / EGYEB ==${N}
+  nmtui                Wi-Fi beallitas       ip a, ping, nmap, iperf3, ssh, rclone
+  virusscan MAPPA      ClamAV ellenorzes
+  kb hu|us|de          billentyuzet kiosztas
+  forensic ro|rw DEV   lemez irasvedelem
+  act report           diagnosztikai jelentes
+  act doctor           hianyzo eszkozok ellenorzese
+  act firmware         ujrainditas az UEFI beallitasokba
+  reboot, poweroff
+
+${C}== GUI ==${N}   gui  |  gui list  |  gui browser|files|disks|partitions|smart|editor
+          Egy app teljes kepernyon. Kilepes vissza a shellbe: ${G}Ctrl+Esc${N}
+EOF
+}
+
+guide() {
+    cat <<EOF
+${C}MINDIG ELOSZOR:${N} ha az adat fontos es a lemez hibas lehet (smart), ELOBB klonozd (clone),
+es a masolaton dolgozz.
+
+${Y}Nem bootol a Windows${N}
+  1. smart                       - egeszseges-e a lemez?
+  2. winfix list                 - megvan-e a Windows es az EFI particio?
+  3. winfix bootfix              - UEFI boot bejegyzes visszaallitasa
+     winfix mbr /dev/sdX         - regi (MBR) rendszer boot kodja
+  4. ntfs hiba: winfix ntfsfix /dev/sdXN, majd Windowsban chkdsk /f
+  (BCD/sfc/DISM javitas csak Windows telepito USB-rol lehetseges.)
+
+${Y}Elfelejtett Windows helyi jelszo${N}      winfix password /dev/sdXN
+  (Microsoft-fiok jelszavat nem lehet igy visszaallitani.)
+
+${Y}Veletlenul torolt fajlok${N}
+  NE irj a lemezre!  NTFS: winfix undelete ; ext4: extundelete/ext4magic ; barmi: photorec
+
+${Y}Eltunt particio${N}            testdisk /dev/sdX
+
+${Y}Haldoklo / kattogo HDD${N}     clone disk /dev/sdX /dev/sdY   (ne futtass fsck-t az eredetin)
+
+${Y}Nem bootol a Linux${N}         linuxfix list ; linuxfix grub /dev/sdXN ; linuxfix fsck /dev/sdXN
+
+${Y}Mac adatmentes${N}             macfix list ; macfix backup /dev/sdXN /mnt/kulso
+  (T2 es Apple Silicon korlatok: macfix info)
+
+${Y}Veletlen lefagyas, kek halal${N}  Memtest86+ a boot menubol ; smart ; sensors
+
+${Y}Virusgyanu${N}                 winfix mount /dev/sdXN ; virusscan /mnt/win
+EOF
+}
+
+menu() {
+    local c
+    while true; do
+        c=$(whiptail --title "ACT - Advanced Computer Tool" --menu "Valassz:" 20 70 12 \
+            smart    "Lemezek egeszsege" \
+            diskpart "Particiokezeles" \
+            testdisk "Elveszett particiok" \
+            photorec "Torolt fajlok" \
+            winfix   "Windows javitas" \
+            macfix   "macOS mentes" \
+            linuxfix "Linux javitas" \
+            nmtui    "Halozat / Wi-Fi" \
+            mc       "Fajlkezelo" \
+            gui      "Grafikus alkalmazasok" \
+            sysinfo  "Gep adatai" \
+            guide    "Hibakereso utmutato" \
+            3>&1 1>&2 2>&3) || break
+        clear
+        case $c in
+            guide) act guide ;;
+            *) "$c" ;;
+        esac
+        read -r -p "Enter a menuhoz..." _
+    done
+}
+
+doctor() {
+    local t miss=0
+    for t in diskpart smart winfix macfix linuxfix acopy clone gui testdisk photorec ddrescue \
+             smartctl nvme hdparm parted sgdisk sfdisk ntfsfix chntpw cryptsetup dislocker \
+             apfs-fuse fsck.hfsplus fvdemount dmg2img btrfs xfs_repair e2fsck mdadm lvm \
+             grub-install efibootmgr nmtui mc tmux nwipe clamscan xinit openbox; do
+        if command -v "$t" >/dev/null 2>&1; then printf '  %-14s %sOK%s\n' "$t" "$G" "$N"
+        else printf '  %-14s %shianyzik%s\n' "$t" "$R" "$N"; miss=1; fi
+    done
+    if [ -s /usr/share/act/missing-packages.txt ]; then
+        echo; echo "A buildnel kihagyott csomagok:"; sed 's/^/  /' /usr/share/act/missing-packages.txt
+    fi
+    return $miss
+}
+
+report() {
+    local dir=${1:-$ACT_LOG} f d
+    mkdir -p "$dir"; f="$dir/act-report-$(date +%Y%m%d-%H%M%S).txt"
+    {
+        echo "ACT jelentes - $(date)"
+        echo; echo "== Kernel =="; uname -a; cat /proc/cmdline
+        echo; echo "== Gep =="; dmidecode -t system -t bios 2>/dev/null
+        echo; echo "== CPU / RAM =="; lscpu; free -h
+        echo; echo "== Lemezek =="; lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MODEL,SERIAL,TRAN
+        echo; echo "== UEFI boot =="; efibootmgr -v 2>/dev/null || echo "nem UEFI mod"
+        echo; echo "== PCI =="; lspci -nnk
+        echo; echo "== USB =="; lsusb
+        for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{print $1}'); do
+            echo; echo "== SMART $d =="; smartctl -x "$d" 2>&1
+        done
+        echo; echo "== Kernel hibak =="; dmesg --level=emerg,alert,crit,err,warn 2>/dev/null | tail -n 200
+    } > "$f"
+    ok "Jelentes: $f"
+    case $f in /root/*) warn "Ez a RAM-ban van; masold kulso lemezre ujrainditas elott." ;; esac
+}
+
+case "${1:-help}" in
+    help|-h|--help) help_all ;;
+    banner)  banner ;;
+    guide)   guide | less -RFX ;;
+    menu)    menu ;;
+    doctor)  doctor ;;
+    report)  report "${2:-}" ;;
+    firmware) systemctl reboot --firmware-setup || die "ez a gep nem tamogatja (BIOS mod?)" ;;
+    find)    help_all | grep -i -- "${2:?kulcsszo kell}" ;;
+    *)       die "ismeretlen: act $1   (act help)" ;;
+esac

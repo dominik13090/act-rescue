@@ -1,0 +1,72 @@
+#!/bin/bash
+# clone: hibaturo lemez/particio klonozas GNU ddrescue-val.
+. /usr/local/lib/act/common.sh
+
+usage() {
+    cat <<EOF
+clone disk  FORRAS CEL_ESZKOZ     (a CEL teljes tartalma felulirodik)
+clone image FORRAS KEPFAJL.img    (a kepfajl masik lemezre keruljon)
+clone restore KEPFAJL.img CEL_ESZKOZ
+A naplofajl (map) segitsegevel a megszakitott mentes folytathato, ezert tartsd kulso lemezen.
+EOF
+}
+
+size_of() { blockdev --getsize64 "$1"; }
+
+run_rescue() { # forras cel map extra...
+    local src=$1 dst=$2 map=$3; shift 3
+    need ddrescue
+    info "1. menet: a jo teruletek gyors masolasa"
+    ddrescue "$@" -n "$src" "$dst" "$map" || die "ddrescue hiba"
+    info "2. menet: a hibas teruletek ujraprobalasa"
+    ddrescue "$@" -d -r3 "$src" "$dst" "$map" || warn "a 2. menet hibaval allt le"
+    sync
+    command -v ddrescuelog >/dev/null && ddrescuelog -t "$map"
+    ok "Naplofajl: $map"
+}
+
+map_path() {
+    local def="$ACT_LOG/clone-$(date +%Y%m%d-%H%M%S).map" m
+    mkdir -p "$ACT_LOG"
+    m=$(ask "Naplofajl (map) helye [$def]:")
+    printf '%s' "${m:-$def}"
+}
+
+[ $# -eq 3 ] || { usage; exit 2; }
+need_root
+mode=$1 src=$2 dst=$3
+case $mode in
+    disk)
+        need_dev "$src"; need_dev "$dst"
+        for a in $(disks_of "$src"); do
+            for b in $(disks_of "$dst"); do [ "$a" = "$b" ] && die "a forras es a cel ugyanazon a lemezen van"; done
+        done
+        in_use "$src" && die "a forras csatolva van; valaszd le"
+        [ "$(size_of "$dst")" -ge "$(size_of "$src")" ] || die "a cel kisebb, mint a forras"
+        confirm_destroy "$dst" "A CEL felulirodik a forras ($src) tartalmaval"
+        map=$(map_path)
+        run_rescue "$src" "$dst" "$map" -f ;;
+    image)
+        need_dev "$src"
+        in_use "$src" && die "a forras csatolva van; valaszd le"
+        [ -b "$dst" ] && die "kepfajlt adj meg (eszkozhoz: clone disk)"
+        check_dest "$src" "$(dirname -- "$dst")"
+        free=$(df -B1 --output=avail "$(dirname -- "$dst")" | tail -n1)
+        have=0; [ -f "$dst" ] && have=$(du -B1 "$dst" | cut -f1)
+        [ $((free + have)) -ge "$(size_of "$src")" ] || { warn "Lehet, hogy nem fer el a kep."; yesno "Folytatod?" || exit 1; }
+        run_rescue "$src" "$dst" "$dst.map" ;;
+    restore)
+        [ -f "$src" ] || die "nincs ilyen kepfajl"
+        need_dev "$dst"
+        [ "$(size_of "$dst")" -ge "$(stat -c %s "$src")" ] || die "a cel kisebb, mint a kep"
+        kdev=$(findmnt -nro SOURCE -T "$src"); kdev=${kdev%%[*}
+        if [ -b "$kdev" ]; then
+            for a in $(disks_of "$kdev"); do
+                for b in $(disks_of "$dst"); do [ "$a" = "$b" ] && die "a kepfajl a cel lemezen van"; done
+            done
+        fi
+        confirm_destroy "$dst" "A CEL felulirodik a kepfajllal"
+        map=$(map_path)
+        run_rescue "$src" "$dst" "$map" -f ;;
+    *) usage; exit 2 ;;
+esac

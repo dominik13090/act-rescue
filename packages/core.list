@@ -1,0 +1,8 @@
+# Kotelezo csomagok - ezek nelkul nincs mukodo rendszer.
+linux-image-amd64 live-boot live-boot-initramfs-tools initramfs-tools zstd
+systemd-sysv udev dbus kmod util-linux fdisk gdisk parted
+e2fsprogs dosfstools exfatprogs ntfs-3g
+smartmontools nvme-cli cryptsetup lvm2 mdadm
+python3 rsync pv less nano file procps psmisc bash-completion whiptail
+kbd console-setup keyboard-configuration locales
+pciutils usbutils iproute2 ca-certificates efibootmgr

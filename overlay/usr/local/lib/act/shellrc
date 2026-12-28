@@ -1,0 +1,14 @@
+# ACT shell beallitasok (interaktiv bash)
+[[ $- == *i* ]] || return 0
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export EDITOR=nano
+PS1='\[\e[1;36m\]ACT\[\e[0m\] \[\e[1;33m\]\w\[\e[0m\]# '
+HISTSIZE=5000
+alias ll='ls -lah --color=auto'
+alias ls='ls --color=auto'
+alias dp='diskpart'
+alias ..='cd ..'
+if [[ -z ${ACT_BANNER_SHOWN:-} ]]; then
+    export ACT_BANNER_SHOWN=1
+    /usr/local/bin/act banner
+fi

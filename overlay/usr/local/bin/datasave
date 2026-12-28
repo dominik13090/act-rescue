@@ -1,0 +1,18 @@
+#!/bin/bash
+# datasave FORRAS CEL : hibaturo masolas serult fajlrendszerrol, naploval.
+. /usr/local/lib/act/common.sh
+[ $# -eq 2 ] || die "hasznalat: datasave FORRAS_MAPPA CEL_MAPPA"
+[ -d "$1" ] || die "nincs ilyen mappa: $1"
+need rsync
+src=$(cd -- "$1" && pwd -P)
+mkdir -p -- "$2" || die "nem hozhato letre: $2"
+dst=$(cd -- "$2" && pwd -P)
+case $dst/ in "${src%/}"/*) die "a cel nem lehet a forrason belul" ;; esac
+mkdir -p "$ACT_LOG"
+log="$ACT_LOG/datasave-$(date +%Y%m%d-%H%M%S).log"
+info "$src -> $dst   (naplo: $log)"
+rsync -rlt --info=progress2 --partial --ignore-errors -- "$src/" "$dst/" 2> >(tee "$log" >&2)
+rc=$?
+sync
+if [ $rc = 0 ]; then ok "Minden atmasolva."; else warn "Nem minden sikerult (kod $rc). Lista: $log"; fi
+exit $rc

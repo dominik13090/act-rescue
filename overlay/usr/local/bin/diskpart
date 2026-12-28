@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""ACT diskpart: Windows diskpart-szeru particiokezelo Linuxon.
+
+  diskpart              interaktiv
+  diskpart --dry-run    csak kiirja, mit futtatna (nem ir a lemezre)
+  diskpart -s FAJL      parancsok fajlbol (a torlo muveletek itt is megerositest kernek)
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+LSBLK_COLS = ("NAME,PATH,TYPE,SIZE,MODEL,SERIAL,TRAN,PTTYPE,PARTTYPE,PARTTYPENAME,"
+              "FSTYPE,LABEL,MOUNTPOINTS,RO,RM,PARTN")
+
+GPT_TYPES = {
+    "primary": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7",
+    "efi": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+    "msr": "E3C9E316-0B5C-4DB8-817D-F92DF00215AE",
+    "linux": "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+}
+MBR_TYPES = {"primary": "7", "efi": "ef", "linux": "83"}
+
+HELP = """
+  list disk | list partition | list volume
+  select disk N | select partition N | select volume N
+  detail disk | detail partition
+  clean                  particios tabla es szignaturak torlese
+  clean all              a teljes lemez felulirasa nullakkal
+  convert gpt | mbr      uj, ures particios tabla (csak ures lemezen)
+  create partition primary|efi|msr|linux [size=MB]
+  delete partition       a bejegyzest torli, az adatot nem irja felul
+  format fs=ntfs|fat32|exfat|ext4|btrfs|xfs [label=NEV] [quick]
+  active | inactive      MBR boot jelzo
+  assign [mount=/mnt/x | letter=X]    csatolas
+  remove                 levalasztas
+  attributes disk clear readonly | set readonly
+  rescan | help | exit
+"""
+
+
+class DpError(Exception):
+    pass
+
+
+def human(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def walk(node):
+    yield node
+    for child in node.get("children") or []:
+        yield from walk(child)
+
+
+def mounts(node):
+    return [m for m in (node.get("mountpoints") or []) if m]
+
+
+def busy_reason(node):
+    """Miert nem szabad irni az eszkozt (vagy None)."""
+    for n in walk(node):
+        if mounts(n):
+            return f"{n['path']} csatolva: {', '.join(mounts(n))}"
+        if n is not node and (n.get("type") in ("crypt", "lvm") or str(n.get("type")).startswith("raid")):
+            return f"{n['path']} aktiv ({n['type']})"
+    return None
+
+
+class DiskPart:
+    def __init__(self, dry_run=False):
+        self.dry = dry_run
+        self.disk = None       # eszkoz utvonal
+        self.part = None       # particio utvonal
+
+    # ---------- rendszer ----------
+    def lsblk(self):
+        mock = os.environ.get("ACT_LSBLK_JSON")
+        if mock:
+            with open(mock) as fh:
+                return json.load(fh)["blockdevices"]
+        out = subprocess.run(["lsblk", "-J", "-b", "-o", LSBLK_COLS],
+                             check=True, capture_output=True, text=True).stdout
+        return json.loads(out)["blockdevices"]
+
+    def disks(self):
+        skip = re.compile(r"^/dev/(loop|ram|zram|sr|fd)")
+        show_loop = os.environ.get("ACT_SHOW_LOOP")
+        return [d for d in self.lsblk()
+                if d.get("type") == "disk" and not skip.match(d["path"])
+                or show_loop and d.get("type") == "loop"]
+
+    def partitions(self, disk):
+        parts = [c for c in disk.get("children") or [] if c.get("type") == "part"]
+        return sorted(parts, key=lambda p: int(p.get("partn") or 0))
+
+    def volumes(self):
+        vols, seen = [], set()
+        for top in self.lsblk():
+            for n in walk(top):
+                if n["path"] in seen:
+                    continue
+                seen.add(n["path"])
+                if n.get("fstype") and n.get("type") != "loop" and n.get("fstype") != "squashfs":
+                    vols.append(n)
+        return vols
+
+    def cur_disk(self):
+        if not self.disk:
+            raise DpError("Nincs kivalasztott lemez (select disk N).")
+        for d in self.disks():
+            if d["path"] == self.disk:
+                return d
+        self.disk = self.part = None
+        raise DpError("A kivalasztott lemez eltunt.")
+
+    def cur_part(self):
+        if not self.part:
+            raise DpError("Nincs kivalasztott particio (select partition N).")
+        for top in self.lsblk():
+            for n in walk(top):
+                if n["path"] == self.part:
+                    return n
+        self.part = None
+        raise DpError("A kivalasztott particio eltunt.")
+
+    def boot_disks(self):
+        found = set()
+        for d in self.disks():
+            for n in walk(d):
+                if n.get("label") == "ACT_LIVE" or any(m.startswith("/run/live") for m in mounts(n)):
+                    found.add(d["path"])
+        return found
+
+    def parent_disk(self, path):
+        for d in self.disks():
+            if any(n["path"] == path for n in walk(d)):
+                return d
+        return None
+
+    def guard(self, node):
+        disk = self.parent_disk(node["path"])
+        if disk and disk["path"] in self.boot_disks():
+            raise DpError("Ez az ACT boot USB-je, nem modositom.")
+        if node.get("ro") in (True, 1, "1"):
+            raise DpError(f"{node['path']} irasvedett (attributes disk clear readonly).")
+        reason = busy_reason(node)
+        if reason:
+            raise DpError(f"Hasznalatban: {reason}. Elobb valaszd le (remove / umount).")
+
+    def guard_table(self, disk):
+        """Particios tabla modositasahoz a teljes lemez legyen szabad."""
+        self.guard(disk)
+
+    def confirm(self, path, what):
+        name = os.path.basename(path)
+        print(f"\nFIGYELEM: {what}: {path}")
+        answer = input(f"A folytatashoz gepeld be: {name} > ").strip()
+        if answer != name:
+            raise DpError("Megszakitva.")
+
+    def run(self, cmd, stdin=None):
+        shown = " ".join(shlex.quote(c) for c in cmd)
+        if stdin:
+            shown = f"echo {shlex.quote(stdin)} | {shown}"
+        if self.dry:
+            print(f"[dry-run] {shown}")
+            return
+        try:
+            subprocess.run(cmd, input=stdin, text=True, check=True)
+        except FileNotFoundError:
+            raise DpError(f"Hianyzik: {cmd[0]}")
+        except subprocess.CalledProcessError as exc:
+            raise DpError(f"Sikertelen ({exc.returncode}): {shown}")
+
+    def settle(self, disk):
+        if self.dry:
+            return
+        subprocess.run(["partprobe", disk], capture_output=True)
+        subprocess.run(["udevadm", "settle"], capture_output=True)
+
+    # ---------- parancsok ----------
+    def cmd_list(self, args):
+        what = args[0] if args else "disk"
+        if what.startswith("dis"):
+            boot = self.boot_disks()
+            print(f"\n  {'Disk':<8}{'Eszkoz':<16}{'Meret':>10}  {'Tabla':<6}{'Tipus':<6}Modell")
+            for i, d in enumerate(self.disks()):
+                mark = "*" if d["path"] == self.disk else " "
+                tag = "  [ACT USB]" if d["path"] in boot else ""
+                print(f"{mark} {i:<8}{d['path']:<16}{human(d['size']):>10}  "
+                      f"{(d.get('pttype') or '-'):<6}{(d.get('tran') or '-'):<6}"
+                      f"{(d.get('model') or '').strip()}{tag}")
+        elif what.startswith("par"):
+            disk = self.cur_disk()
+            print(f"\n  {'Part':<6}{'Eszkoz':<18}{'Meret':>10}  {'FS':<8}{'Tipus'}")
+            for p in self.partitions(disk):
+                mark = "*" if p["path"] == self.part else " "
+                print(f"{mark} {p.get('partn'):<6}{p['path']:<18}{human(p['size']):>10}  "
+                      f"{(p.get('fstype') or 'RAW'):<8}{p.get('parttypename') or ''}")
+        elif what.startswith("vol"):
+            print(f"\n  {'Vol':<5}{'Eszkoz':<24}{'FS':<12}{'Label':<16}{'Meret':>10}  Csatolva")
+            for i, v in enumerate(self.volumes()):
+                mark = "*" if v["path"] == self.part else " "
+                print(f"{mark} {i:<5}{v['path']:<24}{v['fstype']:<12}{(v.get('label') or ''):<16}"
+                      f"{human(v['size']):>10}  {', '.join(mounts(v))}")
+        else:
+            raise DpError("list disk | partition | volume")
+
+    def cmd_select(self, args):
+        if len(args) != 2 or not args[1].isdigit():
+            raise DpError("select disk|partition|volume N")
+        what, num = args[0], int(args[1])
+        if what.startswith("dis"):
+            disks = self.disks()
+            if num >= len(disks):
+                raise DpError("Nincs ilyen lemez.")
+            self.disk, self.part = disks[num]["path"], None
+            print(f"Lemez {num} kivalasztva: {self.disk}")
+        elif what.startswith("par"):
+            for p in self.partitions(self.cur_disk()):
+                if int(p.get("partn") or -1) == num:
+                    self.part = p["path"]
+                    print(f"Particio {num} kivalasztva: {self.part}")
+                    return
+            raise DpError("Nincs ilyen particio.")
+        elif what.startswith("vol"):
+            vols = self.volumes()
+            if num >= len(vols):
+                raise DpError("Nincs ilyen kotet.")
+            self.part = vols[num]["path"]
+            parent = self.parent_disk(self.part)
+            self.disk = parent["path"] if parent else None
+            print(f"Kotet {num} kivalasztva: {self.part}")
+        else:
+            raise DpError("select disk|partition|volume N")
+
+    def cmd_detail(self, args):
+        node = self.cur_disk() if not args or args[0].startswith("dis") else self.cur_part()
+        for key in ("path", "model", "serial", "tran", "pttype", "parttypename",
+                    "fstype", "label", "ro", "rm"):
+            if node.get(key) not in (None, ""):
+                print(f"  {key:<14}: {node[key]}")
+        print(f"  {'size':<14}: {human(node['size'])}")
+        if mounts(node):
+            print(f"  {'mounted':<14}: {', '.join(mounts(node))}")
+
+    def cmd_clean(self, args):
+        disk = self.cur_disk()
+        self.guard_table(disk)
+        full = args[:1] == ["all"]
+        self.confirm(disk["path"], "TELJES FELULIRAS" if full else "A particios tabla torlodik")
+        if full:
+            size = int(disk["size"])
+            self.run(["dd", "if=/dev/zero", f"of={disk['path']}", "bs=4M",
+                      f"count={size}", "iflag=count_bytes", "oflag=direct",
+                      "conv=fsync", "status=progress"])
+        else:
+            for p in self.partitions(disk):
+                self.run(["wipefs", "-a", p["path"]])
+            self.run(["wipefs", "-a", disk["path"]])
+            self.run(["sgdisk", "--zap-all", disk["path"]])
+        self.part = None
+        self.settle(disk["path"])
+        print("A lemez torolve.")
+
+    def cmd_convert(self, args):
+        if args not in (["gpt"], ["mbr"]):
+            raise DpError("convert gpt | convert mbr")
+        disk = self.cur_disk()
+        self.guard_table(disk)
+        if self.partitions(disk):
+            raise DpError("A lemezen vannak particiok. Elobb: clean (adatvesztes!).")
+        if disk.get("fstype"):
+            raise DpError(f"A lemezen {disk['fstype']} fajlrendszer van. Elobb: clean.")
+        self.confirm(disk["path"], f"Uj {args[0].upper()} particios tabla")
+        self.run(["parted", "-s", disk["path"], "mklabel", "gpt" if args[0] == "gpt" else "msdos"])
+        self.settle(disk["path"])
+
+    def cmd_create(self, args):
+        if len(args) < 2 or not args[0].startswith("par"):
+            raise DpError("create partition primary|efi|msr|linux [size=MB]")
+        kind = args[1]
+        opts = self.options(args[2:])
+        disk = self.cur_disk()
+        self.guard_table(disk)
+        table = disk.get("pttype")
+        if table not in ("gpt", "dos"):
+            raise DpError("Nincs particios tabla. Elobb: convert gpt (vagy mbr).")
+        types = GPT_TYPES if table == "gpt" else MBR_TYPES
+        if kind not in types:
+            raise DpError(f"'{kind}' nem hozhato letre {table} lemezen.")
+        fields = []
+        if "size" in opts:
+            if not opts["size"].isdigit() or int(opts["size"]) < 1:
+                raise DpError("size= pozitiv egesz szam, MB-ban.")
+            fields.append(f"size={opts['size']}MiB")
+        fields.append(f"type={types[kind]}")
+        before = {p["path"] for p in self.partitions(disk)}
+        # --wipe never: ha egy torolt particiot hozol vissza, a tartalma megmarad.
+        self.run(["sfdisk", "--append", "--wipe", "never", "--wipe-partitions", "never",
+                  disk["path"]], stdin=", ".join(fields) + "\n")
+        self.settle(disk["path"])
+        new = [p for p in self.partitions(self.cur_disk()) if p["path"] not in before]
+        if new:
+            self.part = new[0]["path"]
+            print(f"Letrehozva es kivalasztva: {self.part}")
+            if new[0].get("fstype"):
+                print(f"Megj.: regi {new[0]['fstype']} fajlrendszer latszik rajta.")
+
+    def cmd_delete(self, args):
+        if not args or not args[0].startswith("par"):
+            raise DpError("delete partition")
+        part = self.cur_part()
+        disk = self.parent_disk(part["path"])
+        if not disk or part.get("type") != "part":
+            raise DpError("Ez nem particio.")
+        self.guard(part)
+        # Az sfdisk a mas particiokon levo csatolasok mellett is elbukhat: az egesz lemez legyen szabad.
+        self.guard_table(disk)
+        self.confirm(part["path"], "A particio torlodik")
+        self.run(["sfdisk", "--delete", disk["path"], str(part["partn"])])
+        self.part = None
+        self.settle(disk["path"])
+
+    def options(self, args):
+        opts = {}
+        for a in args:
+            key, sep, value = a.partition("=")
+            opts[key.lower()] = value if sep else True
+        return opts
+
+    def cmd_format(self, args):
+        opts = self.options(args)
+        fs = str(opts.get("fs", "")).lower()
+        label = opts.get("label")
+        label = label if isinstance(label, str) else None
+        cmds = {
+            "ntfs": ["mkfs.ntfs", "-F"] + (["-Q"] if opts.get("quick") else []) + (["-L", label] if label else []),
+            "fat32": ["mkfs.vfat", "-F", "32"] + (["-n", label.upper()[:11]] if label else []),
+            "exfat": ["mkfs.exfat"] + (["-L", label] if label else []),
+            "ext4": ["mkfs.ext4", "-F"] + (["-L", label] if label else []),
+            "btrfs": ["mkfs.btrfs", "-f"] + (["-L", label] if label else []),
+            "xfs": ["mkfs.xfs", "-f"] + (["-L", label] if label else []),
+        }
+        if fs not in cmds:
+            raise DpError("format fs=ntfs|fat32|exfat|ext4|btrfs|xfs [label=NEV] [quick]")
+        part = self.cur_part()
+        if part.get("type") == "disk":
+            raise DpError("Teljes lemezt nem formazok; hozz letre particiot.")
+        self.guard(part)
+        self.confirm(part["path"], f"Formazas ({fs}), minden adat elvesz")
+        self.run(cmds[fs] + [part["path"]])
+        self.settle(self.disk or part["path"])
+
+    def cmd_active(self, args, on=True):
+        part = self.cur_part()
+        disk = self.parent_disk(part["path"])
+        if not disk or disk.get("pttype") != "dos" or part.get("type") != "part":
+            raise DpError("Csak MBR lemez particiojan hasznalhato.")
+        if disk["path"] in self.boot_disks():
+            raise DpError("Ez az ACT boot USB-je.")
+        self.run(["parted", "-s", disk["path"], "set", str(part["partn"]), "boot",
+                  "on" if on else "off"])
+
+    def cmd_assign(self, args):
+        part = self.cur_part()
+        if mounts(part):
+            raise DpError(f"Mar csatolva: {mounts(part)[0]}")
+        fs = part.get("fstype")
+        if not fs:
+            raise DpError("Nincs fajlrendszer (RAW). Elobb format.")
+        opts = self.options(args)
+        target = opts.get("mount")
+        if not isinstance(target, str):
+            letter = opts.get("letter")
+            name = letter.upper() if isinstance(letter, str) else os.path.basename(part["path"])
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise DpError("Ervenytelen betujel.")
+            target = f"/mnt/{name}"
+        self.run(["mkdir", "-p", target])
+        cmd = ["mount"]
+        if fs == "ntfs":
+            cmd += ["-t", "ntfs-3g"]
+        self.run(cmd + [part["path"], target])
+        print(f"Csatolva: {target}")
+
+    def cmd_remove(self, args):
+        part = self.cur_part()
+        if not mounts(part):
+            raise DpError("Nincs csatolva.")
+        for m in mounts(part):
+            if m.startswith("/run/live") or m == "/":
+                raise DpError("A futo rendszert nem valasztom le.")
+            self.run(["swapoff", part["path"]] if m == "[SWAP]" else ["umount", m])
+
+    def cmd_attributes(self, args):
+        if len(args) != 3 or not args[0].startswith("dis") or args[2] != "readonly" \
+                or args[1] not in ("set", "clear"):
+            raise DpError("attributes disk set|clear readonly")
+        disk = self.cur_disk()
+        flag = "--setro" if args[1] == "set" else "--setrw"
+        for n in walk(disk):
+            self.run(["blockdev", flag, n["path"]])
+
+    def cmd_rescan(self, args):
+        if self.disk:
+            self.settle(self.disk)
+        print("Ujraolvasva.")
+
+    def execute(self, line):
+        line = line.strip()
+        if not line or line.startswith(("#", "rem ")):
+            return True
+        try:
+            words = shlex.split(line)
+        except ValueError as exc:
+            raise DpError(f"Hibas idezojel: {exc}")
+        # A parancsszavak kisbetusek; az ertekek (label, mount) valtozatlanok.
+        words = [w if "=" in w else w.lower() for w in words]
+        words = [w.partition("=")[0].lower() + "=" + w.partition("=")[2] if "=" in w else w for w in words]
+        cmd, args = words[0], words[1:]
+        if cmd in ("exit", "quit"):
+            return False
+        if cmd in ("help", "?"):
+            print(HELP)
+            return True
+        table = {
+            "list": self.cmd_list, "select": self.cmd_select, "sel": self.cmd_select,
+            "detail": self.cmd_detail, "clean": self.cmd_clean, "convert": self.cmd_convert,
+            "create": self.cmd_create, "delete": self.cmd_delete, "format": self.cmd_format,
+            "active": self.cmd_active, "inactive": lambda a: self.cmd_active(a, on=False),
+            "assign": self.cmd_assign, "remove": self.cmd_remove,
+            "attributes": self.cmd_attributes, "rescan": self.cmd_rescan,
+        }
+        if cmd not in table:
+            raise DpError(f"Ismeretlen parancs: {cmd} (help)")
+        table[cmd](args)
+        return True
+
+
+def main():
+    ap = argparse.ArgumentParser(description="ACT diskpart")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("-s", "--script")
+    opts = ap.parse_args()
+    if os.geteuid() != 0 and not opts.dry_run:
+        sys.exit("root jog kell")
+    dp = DiskPart(opts.dry_run)
+
+    if opts.script:
+        with open(opts.script, encoding="utf-8-sig") as fh:
+            for line in fh:
+                try:
+                    print(f"DISKPART> {line.strip()}")
+                    if not dp.execute(line):
+                        break
+                except (DpError, EOFError) as exc:
+                    sys.exit(f"Hiba, a script leallt: {exc}")
+        return
+
+    try:
+        import readline  # noqa: F401  (elozmenyek, szerkesztes)
+    except ImportError:
+        pass
+    print("ACT DiskPart" + (" [DRY-RUN]" if opts.dry_run else "") + "  -  'help' a parancsokhoz")
+    while True:
+        try:
+            if not dp.execute(input("DISKPART> ")):
+                break
+        except DpError as exc:
+            print(exc)
+        except subprocess.CalledProcessError as exc:
+            print(f"Hiba: {exc}")
+        except KeyboardInterrupt:
+            print("\n(exit a kilepeshez)")
+        except EOFError:
+            print()
+            break
+
+
+if __name__ == "__main__":
+    main()

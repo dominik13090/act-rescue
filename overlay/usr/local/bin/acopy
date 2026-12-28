@@ -1,0 +1,74 @@
+#!/bin/bash
+# ACT fajl-vagolap:  acopy FAJLOK... | acut FAJLOK... | apaste [-a] [MAPPA] | aclip [clear]
+. /usr/local/lib/act/common.sh
+STATE=${ACT_CLIP_DIR:-/run/act}
+LIST=$STATE/clipboard
+MODE=$STATE/clipmode
+mkdir -p "$STATE"
+
+store() { # copy|cut fajlok...
+    local mode=$1; shift
+    [ $# -gt 0 ] || die "adj meg legalabb egy fajlt vagy mappat"
+    local f items=()
+    for f in "$@"; do
+        [ -e "$f" ] || [ -L "$f" ] || die "nincs ilyen: $f"
+        f=${f%/}
+        case $(basename -- "$f") in .|..) f=$(cd -- "$f" && pwd -P) ;; esac
+        # A szimbolikus linket magat tesszuk a vagolapra, nem a celjat.
+        items+=("$(cd "$(dirname -- "$f")" && pwd -P)/$(basename -- "$f")")
+    done
+    printf '%s\0' "${items[@]}" > "$LIST"
+    echo "$mode" > "$MODE"
+    ok "${#items[@]} elem a vagolapon ($mode). Beillesztes: apaste [MAPPA]"
+}
+
+show() {
+    [ -s "$LIST" ] || { echo "A vagolap ures."; return; }
+    echo "Mod: $(cat "$MODE")"
+    tr '\0' '\n' < "$LIST" | sed 's/^/  /'
+}
+
+paste_items() {
+    local flags=-rlt
+    [ "${1:-}" = -a ] && { flags=-aHAX; shift; }
+    local dest=${1:-.}
+    [ -s "$LIST" ] || die "a vagolap ures"
+    need rsync
+    mkdir -p -- "$dest" || die "nem hozhato letre: $dest"
+    dest=$(cd -- "$dest" && pwd -P)
+    local mode items=() src failed=0
+    mode=$(cat "$MODE")
+    mapfile -d '' -t items < "$LIST"
+    for src in "${items[@]}"; do
+        local target=$dest/$(basename -- "$src")
+        # Onmagara masolas / sajat almappajaba masolas: a "cut" adatvesztest okozna.
+        if [ -e "$target" ] && [ "$target" -ef "$src" ]; then warn "kihagyva (ugyanaz): $src"; failed=1; continue; fi
+        case $dest/ in "$src"/*) warn "kihagyva (a cel a forrason belul van): $src"; failed=1; continue ;; esac
+        info "$src -> $dest/"
+        if [ "$mode" = cut ]; then
+            if rsync "$flags" --info=progress2 --checksum --remove-source-files -- "$src" "$dest/"; then
+                # A linkek/specialis fajlok a helyukon maradnak; csak az ures mappak torlodnek.
+                [ -d "$src" ] && [ ! -L "$src" ] && find "$src" -depth -type d -empty -delete
+            else
+                failed=1
+            fi
+        else
+            rsync "$flags" --info=progress2 -- "$src" "$dest/" || failed=1
+        fi
+    done
+    sync
+    if [ $failed = 0 ]; then
+        ok "Kesz."
+        [ "$mode" = cut ] && rm -f "$LIST" "$MODE"
+    else
+        warn "Voltak hibak vagy kihagyott elemek."
+        return 1
+    fi
+}
+
+case $(basename "$0") in
+    acut)   store cut "$@" ;;
+    apaste) paste_items "$@" ;;
+    aclip)  if [ "${1:-}" = clear ]; then rm -f "$LIST" "$MODE"; else show; fi ;;
+    *)      store copy "$@" ;;
+esac

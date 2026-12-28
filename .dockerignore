@@ -1,0 +1,7 @@
+out/
+windows/
+*.bat
+*.iso
+*.log
+tools/
+build-error.txt
